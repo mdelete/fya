@@ -155,3 +155,5 @@ Das Suchfeld sucht ab zwei Zeichen in Künstler, Album und Titel.
 
 * https://github.com/longbridge/gpui-fast
 * https://github.com/longbridge/gpui-kit
+* https://github.com/ruuda/bs1770
+* https://ffmpeg-cookbook.com/en/articles/loudness-normalization/
