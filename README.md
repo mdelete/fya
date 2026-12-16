@@ -62,6 +62,26 @@ Konsolenfenster). Daten liegen unter `%APPDATA%\fya\`. Die CI (`.github/workflow
 die .exe aber auch auf Anfrage über Actions. Beim Cross-Kompilieren von macOS/Linux
 (`--target x86_64-pc-windows-gnu`, benötigt mingw-w64 (brew install mingw-w64)) wird das Icon nicht eingebettet.
 
+## Dateizuordnung („Öffnen mit FYA“)
+FYA meldet dem Betriebssystem, dass es `mp3`, `aac`, `m4a` und `opus` öffnen kann
+(`ogg`/`flac` nur mit Feature `ogg`, sie sind nicht eingetragen). Eine so geöffnete Datei wird abgespielt:
+liegt sie in der Mediathek, mit dem ganzen Album als Wiedergabeliste. Liegt sie außerhalb
+des Musikordners, fragt FYA, ob sie hinzugefügt werden soll. Bei „Hinzufügen“ wird sie nach
+`<Musikordner>/<Künstler>/<Album>/` **verschoben** (Ordner werden angelegt, nichts wird überschrieben).
+Künstler, Album und Titel kommen aus den Tags, sonst aus dem Dateinamen `Künstler - Titel.ext`
+(bzw. `Künstler - Album - Titel.ext`); fehlt das Album, heißt der Ordner „Unknown Album“, fehlt der
+Künstler „Unknown Artist“. Titel mit Compilation-Tag landen in „Compilations“.
+
+- **macOS:** `macos/Info.plist` enthält die Dokumenttypen (`CFBundleDocumentTypes`). Entitlements sind
+  nicht nötig, die App läuft ohne Sandbox. Nach dem Bauen des Bundles ggf. einmal
+  `/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f target/FYA.app`.
+  Standardprogramm: Finder → Informationen (Cmd+I) → „Öffnen mit“ → „Alle ändern …“.
+- **Linux:** `linux/fya.desktop` enthält `MimeType=…` und `Exec=fya %F` (Installation siehe oben); danach
+  `update-desktop-database ~/.local/share/applications`.
+- **Windows:** `windows/fya-file-associations.reg` öffnen und den Pfad zur `fya.exe` anpassen, dann
+  doppelklicken (nur Benutzer-Registry). FYA erscheint danach unter „Öffnen mit“; das Standardprogramm
+  wählt man dort selbst. Eine zweite Instanz wird nicht erkannt: jede geöffnete Datei startet ein eigenes Fenster.
+
 ## Cargo-Features
 | Feature | Standard | Wirkung |
 |---|---|---|

@@ -11,12 +11,13 @@ mod lang;
 mod media_controls;
 mod mixtape;
 mod musicbrainz;
+mod open_files;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -88,11 +89,18 @@ fn main() -> anyhow::Result<()> {
     // iced ruft die Boot-Funktion genau einmal auf; so reichen wir die
     // bereits erzeugten Objekte hinein.
     let init = RefCell::new(Some((library, audio, db_path)));
+    // Dateien aus „Öffnen mit“ (Windows/Linux als Argument; macOS meldet sie per Apple-Event)
+    let open = open_files::from_args();
+    #[cfg(target_os = "macos")]
+    open_files::register_system_handler();
 
     iced::application(
         move || {
             let (library, audio, db_path) = init.borrow_mut().take().expect("boot nur einmal");
-            PlayerApp::new(library, audio, db_path)
+            let (mut app, task) = PlayerApp::new(library, audio, db_path);
+            app.pending_open = open.clone();
+            app.process_open();
+            (app, task)
         },
         PlayerApp::update,
         PlayerApp::view,
@@ -357,6 +365,11 @@ enum Message {
     /// Einstellungsdialog (modal) öffnen/schließen
     /// Trennlinie zwischen den Spalten gezogen
     PaneResized(pane_grid::ResizeEvent),
+    /// Das System möchte Audiodateien öffnen („Öffnen mit“, Doppelklick)
+    OpenFiles(Vec<PathBuf>),
+    /// Dateien außerhalb der Mediathek in den Musikordner einsortieren / nicht einsortieren
+    ImportConfirm,
+    ImportDecline,
     /// Fenster skaliert (für die gespeicherte Größe)
     WindowResized(iced::Size),
     /// Geänderte Oberflächen-Einstellungen in die DB schreiben
@@ -454,6 +467,15 @@ struct TagEditor {
     fields: TagEdit,
     error: Option<String>,
     saving: bool,
+}
+
+/// Frage „Zur Mediathek hinzufügen?“ für geöffnete Dateien außerhalb des Musikordners
+struct ImportDialog {
+    /// Datei und Ziel im Musikordner
+    files: Vec<(PathBuf, PathBuf)>,
+    /// Anzeigetext: Titel bzw. Anzahl und Zielordner (relativ zum Musikordner)
+    what: String,
+    target: String,
 }
 
 /// Modale Dialoge rund um Playlists
@@ -585,6 +607,12 @@ struct PlayerApp {
     pl_selected: Option<i64>,
     pl_tracks: Vec<Track>,
     playlist_dialog: Option<PlaylistDialog>,
+    /// Vom System geöffnete Dateien, die noch auf die fertige Mediathek warten
+    pending_open: Vec<PathBuf>,
+    /// Frage „Zur Mediathek hinzufügen?“ für Dateien außerhalb des Musikordners
+    import_dialog: Option<ImportDialog>,
+    /// Nächste (negative) ID für Titel, die nicht in der Mediathek stehen
+    adhoc_id: i64,
 
     queue: Vec<Track>,
     queue_index: Option<usize>,
@@ -808,6 +836,9 @@ impl PlayerApp {
             pl_selected: None,
             pl_tracks: Vec::new(),
             playlist_dialog: None,
+            pending_open: Vec::new(),
+            import_dialog: None,
+            adhoc_id: -1,
             artists: Vec::new(),
             albums: Vec::new(),
             tracks: Vec::new(),
@@ -1039,6 +1070,9 @@ impl PlayerApp {
         #[cfg_attr(not(feature = "controls"), allow(unused_mut))]
         let mut subscriptions = vec![ticker, keys, spinner];
 
+        // Dateien, die das System zur Laufzeit öffnen lässt (macOS)
+        subscriptions.push(Subscription::run(open_files::requests).map(Message::OpenFiles));
+
         // Fenstergröße mitschreiben; gespeichert wird gebündelt, nicht bei jedem Pixel
         subscriptions.push(event::listen_with(|event, _status, _id| match event {
             Event::Window(iced::window::Event::Resized(s)) => Some(Message::WindowResized(s)),
@@ -1065,6 +1099,7 @@ impl PlayerApp {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.update_state(message);
+        self.process_open();
         #[cfg(feature = "controls")]
         self.sync_media_controls();
         task
@@ -1170,6 +1205,9 @@ impl PlayerApp {
                 self.window.size = s;
                 self.ui_dirty = true;
             }
+            Message::OpenFiles(files) => self.pending_open.extend(files),
+            Message::ImportConfirm => return self.import_confirm(),
+            Message::ImportDecline => self.import_dialog = None,
             Message::SaveUi => {
                 self.ui_dirty = false;
                 let lib = &self.library;
@@ -1280,6 +1318,8 @@ impl PlayerApp {
                     self.device_menu_open = false;
                 } else if self.tag_editor.as_ref().is_some_and(|ed| !ed.saving) {
                     self.tag_editor = None;
+                } else if self.import_dialog.is_some() {
+                    self.import_dialog = None;
                 } else {
                     self.playlist_dialog = None;
                 }
@@ -1862,7 +1902,10 @@ impl PlayerApp {
 
     /// Dialog oder Popover offen? Dann greifen die Navigationstasten nicht.
     fn modal_open(&self) -> bool {
-        self.tag_editor.is_some() || self.playlist_dialog.is_some() || self.device_menu_open
+        self.tag_editor.is_some()
+            || self.playlist_dialog.is_some()
+            || self.import_dialog.is_some()
+            || self.device_menu_open
     }
 
     /// Tab / Umschalt+Tab: in der linken Spalte der Music- bzw. Compilations-Ansicht einen
@@ -2030,6 +2073,166 @@ impl PlayerApp {
     }
 
     // --- Wiedergabe --------------------------------------------------------
+
+    /// Spielt die vom System geöffneten Dateien, sobald die Mediathek bereit ist.
+    /// Ist die Datei nicht im Musikordner, wird gefragt, ob sie einsortiert werden soll.
+    fn process_open(&mut self) {
+        if self.pending_open.is_empty()
+            || !matches!(self.phase, Phase::Ready | Phase::NeedsFolder)
+            || self.modal_open()
+        {
+            return;
+        }
+        log::debug!("Öffnen: {:?}", self.pending_open);
+        let root = self.access.as_ref().map(|a| a.path().to_path_buf());
+        let canonical_root = root.as_ref().and_then(|r| r.canonicalize().ok());
+        let mut queue: Vec<Track> = Vec::new();
+        let mut unknown: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut single_known = false;
+        let paths = std::mem::take(&mut self.pending_open);
+        for path in paths.into_iter().filter(|p| open_files::is_supported(p)) {
+            if !path.is_file() {
+                self.status = Some(t!("open.not_found", path = path.display()).to_string());
+                continue;
+            }
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let known = [&path, &canonical]
+                .into_iter()
+                .find_map(|p| self.library.track_by_path(p).ok().flatten());
+            if let Some(track) = known {
+                single_known = queue.is_empty();
+                queue.push(track);
+                continue;
+            }
+            let info = db::import_info(&path);
+            // Datei liegt schon im Musikordner (noch nicht eingelesen): nicht verschieben
+            let inside = canonical_root
+                .as_ref()
+                .is_some_and(|r| canonical.starts_with(r));
+            if let (Some(root), false) = (&root, inside) {
+                unknown.push((path.clone(), open_files::import_target(root, &info, &path)));
+            }
+            queue.push(self.adhoc_track(path, info));
+        }
+        if queue.is_empty() {
+            return;
+        }
+        // Eine einzelne bekannte Datei: das ganze Album als Wiedergabeliste
+        let mut start = 0;
+        if single_known && queue.len() == 1 {
+            if let Ok(album) = self.library.tracks_by_album(queue[0].album_id) {
+                if let Some(i) = album.iter().position(|t| t.id == queue[0].id) {
+                    queue = album;
+                    start = i;
+                }
+            }
+        }
+        self.queue = queue;
+        self.play_at(start);
+
+        if let (Some(root), false) = (&root, unknown.is_empty()) {
+            let target = |t: &Path| {
+                t.parent()
+                    .and_then(|d| d.strip_prefix(root).ok())
+                    .unwrap_or(t)
+                    .display()
+                    .to_string()
+            };
+            let (what, target) = match &unknown[..] {
+                [(path, to)] => (
+                    self.queue
+                        .iter()
+                        .find(|t| &t.path == path)
+                        .map_or_else(|| path.display().to_string(), |t| t.title.clone()),
+                    target(to),
+                ),
+                many => (
+                    t!("open.n_files", n = many.len()).to_string(),
+                    t!("open.artist_album").to_string(),
+                ),
+            };
+            self.import_dialog = Some(ImportDialog {
+                files: unknown,
+                what,
+                target,
+            });
+        }
+    }
+
+    /// Titel für eine Datei, die nicht in der Mediathek steht (negative ID).
+    fn adhoc_track(&mut self, path: PathBuf, info: db::ImportInfo) -> Track {
+        let id = self.adhoc_id;
+        self.adhoc_id -= 1;
+        Track {
+            id,
+            path,
+            title: info.title,
+            track_no: info.track_no,
+            duration_secs: info.duration_secs,
+            album_title: info
+                .album
+                .clone()
+                .unwrap_or_else(|| open_files::UNKNOWN_ALBUM.to_string()),
+            artist_name: info
+                .artist
+                .unwrap_or_else(|| open_files::UNKNOWN_ARTIST.to_string()),
+            artist_tag: info.artist_tag,
+            album_tag: info.album,
+            compilation: info.compilation,
+            album_id: -1,
+            missing: false,
+        }
+    }
+
+    /// „Hinzufügen“: Dateien in den Musikordner verschieben, neu einlesen, danach abspielen.
+    fn import_confirm(&mut self) -> Task<Message> {
+        let Some(dialog) = self.import_dialog.take() else {
+            return Task::none();
+        };
+        // Der Titel läuft evtl. noch: Datei freigeben, danach startet die Wiedergabe neu
+        self.stop_playback();
+        let mut moved = Vec::new();
+        let mut errors = Vec::new();
+        for (file, target) in dialog.files {
+            match open_files::move_into_library(&file, &target) {
+                Ok(()) => moved.push(target),
+                Err(e) => errors.push(format!("{e:#}")),
+            }
+        }
+        if !errors.is_empty() {
+            self.notice = Some(t!("open.move_failed", e = errors.join("; ")).to_string());
+        }
+        if moved.is_empty() {
+            return Task::none();
+        }
+        self.pending_open = moved;
+        self.start_scan()
+    }
+
+    fn import_dialog_view(&self) -> Element<'_, Message> {
+        let Some(d) = &self.import_dialog else {
+            return container(text("")).into();
+        };
+        let content = column![
+            text(t!("open.import_title").to_string()).size(20),
+            text(t!("open.import_text", what = d.what).to_string()).size(13),
+            text(d.target.as_str()).size(13).color(col().dim),
+            row![
+                button(text(t!("open.import_no").to_string())).on_press(Message::ImportDecline),
+                button(text(t!("open.import_yes").to_string())).on_press(Message::ImportConfirm),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10);
+        modal(
+            container(content)
+                .padding(20)
+                .max_width(460)
+                .style(panel_style)
+                .into(),
+            Message::ImportDecline,
+        )
+    }
 
     fn play_at(&mut self, index: usize) {
         let Some(track) = self.queue.get(index) else {
@@ -2254,6 +2457,8 @@ impl PlayerApp {
                     self.tag_editor_dialog()
                 } else if self.playlist_dialog.is_some() {
                     self.playlist_dialog_view()
+                } else if self.import_dialog.is_some() {
+                    self.import_dialog_view()
                 } else if self.device_menu_open {
                     self.device_menu()
                 } else {

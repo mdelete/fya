@@ -45,7 +45,7 @@ ogg = ["rodio/vorbis", "rodio/flac"]
 # macOS: Ordner-Dialog, Bookmarks, Icon, Finder (läuft ohne App Sandbox)
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSURL", "NSString", "NSData", "NSError", "NSArray"] }
+objc2-foundation = { version = "0.3", features = ["NSURL", "NSString", "NSData", "NSError", "NSArray", "NSAppleEventManager", "NSAppleEventDescriptor", "NSNotification", "NSObject", "objc2-core-services"] }
 objc2-app-kit = { version = "0.3", features = ["NSOpenPanel", "NSSavePanel", "NSApplication", "NSImage", "NSResponder", "NSWorkspace"] }
 dispatch2 = "0.3"
 

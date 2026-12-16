@@ -2,8 +2,9 @@
 Type=Application
 Name=FYA
 Comment=Musikplayer
-Exec=fya
+Exec=fya %F
 Icon=fya
 Categories=AudioVideo;Audio;Player;
 StartupWMClass=fya
+MimeType=audio/mpeg;audio/aac;audio/aacp;audio/mp4;audio/x-m4a;audio/opus;audio/x-opus+ogg;
 Terminal=false

@@ -1,0 +1,30 @@
+Windows Registry Editor Version 5.00
+
+; FYA in „Öffnen mit“ für Audiodateien eintragen (nur aktueller Benutzer, keine Adminrechte).
+; VOR DEM IMPORT den Pfad zur fya.exe unten anpassen (Backslashes doppelt: \\).
+; Standardprogramm wählen: Rechtsklick auf eine Datei -> Öffnen mit -> Andere App wählen.
+; Entfernen: den Schlüssel HKCU\Software\Classes\Applications\fya.exe löschen.
+
+[HKEY_CURRENT_USER\Software\Classes\Applications\fya.exe]
+"FriendlyAppName"="FYA"
+
+[HKEY_CURRENT_USER\Software\Classes\Applications\fya.exe\shell\open\command]
+@="\"C:\\Pfad\\zu\\fya.exe\" \"%1\""
+
+[HKEY_CURRENT_USER\Software\Classes\Applications\fya.exe\SupportedTypes]
+".mp3"=""
+".aac"=""
+".m4a"=""
+".opus"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.mp3\OpenWithList\fya.exe]
+@=""
+
+[HKEY_CURRENT_USER\Software\Classes\.aac\OpenWithList\fya.exe]
+@=""
+
+[HKEY_CURRENT_USER\Software\Classes\.m4a\OpenWithList\fya.exe]
+@=""
+
+[HKEY_CURRENT_USER\Software\Classes\.opus\OpenWithList\fya.exe]
+@=""

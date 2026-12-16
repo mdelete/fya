@@ -591,6 +591,15 @@ impl Library {
         )
     }
 
+    /// Titel der Mediathek mit diesem Dateipfad.
+    pub fn track_by_path(&self, path: &Path) -> Result<Option<Track>> {
+        let sql = format!("{TRACK_SELECT} WHERE t.path = ?1");
+        Ok(self
+            .query_tracks_with(&sql, [path.to_string_lossy()])?
+            .into_iter()
+            .next())
+    }
+
     pub fn tracks_by_artist(&self, artist_id: i64) -> Result<Vec<Track>> {
         self.query_tracks(
             &format!(
@@ -746,6 +755,65 @@ fn read_meta(path: &Path) -> Meta {
     meta
 }
 
+/// Dateiname ohne Endung als `ARTIST - TITLE` oder `ARTIST - ALBUM - TITLE`
+/// -> (Künstler, Album, Titel). Passt kein Schema (oder ist ein Teil leer): `None`.
+pub fn parse_filename(stem: &str) -> Option<(String, Option<String>, String)> {
+    let parts: Vec<&str> = stem.split(" - ").map(str::trim).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    match parts[..] {
+        [artist, title] => Some((artist.to_string(), None, title.to_string())),
+        [artist, album, title] => Some((
+            artist.to_string(),
+            Some(album.to_string()),
+            title.to_string(),
+        )),
+        _ => None,
+    }
+}
+
+/// Angaben zu einer Datei außerhalb der Mediathek (Tags, sonst Dateiname).
+#[derive(Debug, Clone)]
+pub struct ImportInfo {
+    pub title: String,
+    /// Künstler (Album-Künstler, sonst Künstler-Tag, sonst Dateiname); `None` = unbekannt
+    pub artist: Option<String>,
+    pub artist_tag: Option<String>,
+    pub album: Option<String>,
+    pub compilation: bool,
+    pub track_no: Option<u32>,
+    pub duration_secs: u32,
+}
+
+/// Liest Tags und Dauer; fehlende Angaben kommen aus dem Dateinamen
+/// (`ARTIST - TITLE.*`, siehe [`parse_filename`]). Schreibt nichts in die Datei.
+pub fn import_info(path: &Path) -> ImportInfo {
+    let meta = read_meta(path);
+    let parsed = if meta.artist.is_none() && meta.album_artist.is_none() {
+        parse_filename(&file_stem(path))
+    } else {
+        None
+    };
+    let (p_artist, p_album, p_title) = match parsed {
+        Some((a, al, t)) => (Some(a), al, Some(t)),
+        None => (None, None, None),
+    };
+    ImportInfo {
+        title: meta.title.or(p_title).unwrap_or_else(|| file_stem(path)),
+        artist: meta
+            .album_artist
+            .clone()
+            .or_else(|| meta.artist.clone())
+            .or_else(|| p_artist.clone()),
+        artist_tag: meta.artist.or(p_artist),
+        album: meta.album.or(p_album),
+        compilation: meta.compilation,
+        track_no: meta.track_no,
+        duration_secs: meta.duration_secs,
+    }
+}
+
 /// Hat die Datei weder Titel noch Album noch Künstler, werden diese aus dem
 /// Dateinamen (`ARTIST - TITLE.*` oder `ARTIST - ALBUM - TITLE.*`) gelesen, in
 /// die Datei geschrieben und in `meta` übernommen. Passt kein Schema: nichts tun.
@@ -753,21 +821,14 @@ fn fill_tags_from_filename(path: &Path, meta: &mut Meta) {
     if meta.title.is_some() || meta.album.is_some() || meta.artist.is_some() {
         return;
     }
-    let stem = file_stem(path);
-    let parts: Vec<&str> = stem.split(" - ").map(str::trim).collect();
-    if parts.iter().any(|p| p.is_empty()) {
+    let Some((artist, album, title)) = parse_filename(&file_stem(path)) else {
         return;
-    }
-    let (artist, album, title) = match parts[..] {
-        [artist, title] => (artist, None, title),
-        [artist, album, title] => (artist, Some(album), title),
-        _ => return,
     };
-    match write_tags(path, artist, album, title) {
+    match write_tags(path, &artist, album.as_deref(), &title) {
         Ok(()) => {
-            meta.artist = Some(artist.to_string());
-            meta.album = album.map(str::to_string);
-            meta.title = Some(title.to_string());
+            meta.artist = Some(artist);
+            meta.album = album;
+            meta.title = Some(title);
         }
         Err(e) => eprintln!(
             "    Warnung: Tags für {} nicht geschrieben ({e})",
@@ -2135,5 +2196,25 @@ mod ogg_tests {
             );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod filename_tests {
+    use super::parse_filename;
+
+    #[test]
+    fn dateiname_schemata() {
+        assert_eq!(
+            parse_filename("Artist - Title"),
+            Some(("Artist".into(), None, "Title".into()))
+        );
+        assert_eq!(
+            parse_filename("A - Album - T"),
+            Some(("A".into(), Some("Album".into()), "T".into()))
+        );
+        assert_eq!(parse_filename("nur Titel"), None);
+        assert_eq!(parse_filename("A -  - T"), None);
+        assert_eq!(parse_filename("A - B - C - D"), None);
     }
 }
