@@ -876,7 +876,7 @@ pub fn read_cover(path: &Path) -> Option<Vec<u8>> {
 /// nur nach der Endung entscheidet (`.ogg` wäre immer Vorbis, `.oga` unbekannt), wird der
 /// Dateityp zuerst am Inhalt erkannt; die Endung dient nur als Rückfall. So lassen sich auch
 /// Opus-Dateien mit der Endung `.ogg` lesen. (Ogg-FLAC kann `lofty` nicht – siehe README.)
-fn open_tagged(path: &Path) -> Result<lofty::file::TaggedFile> {
+pub(crate) fn open_tagged(path: &Path) -> Result<lofty::file::TaggedFile> {
     Ok(lofty::probe::Probe::open(path)?.guess_file_type()?.read()?)
 }
 
@@ -1197,6 +1197,28 @@ pub fn search_bpm(db_path: &Path, lo: u32, hi: u32) -> Result<SearchHits> {
         }
     }
     Ok(hits)
+}
+
+/// Dateipfade der Mediathek, nach Album gruppiert (Reihenfolge wie in der Albumansicht).
+/// Eigene Verbindung, läuft auf einem Worker-Thread.
+pub fn album_files(db_path: &Path) -> Result<Vec<Vec<PathBuf>>> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| t!("db.open", path = db_path.display()))?;
+    let mut st = conn.prepare(
+        "SELECT album_id, path FROM tracks
+         ORDER BY album_id, disc_no, COALESCE(track_no, 9999), title COLLATE NOCASE",
+    )?;
+    let mut albums: Vec<Vec<PathBuf>> = Vec::new();
+    let mut last = None;
+    for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+        let (album, path) = row?;
+        if last != Some(album) {
+            albums.push(Vec::new());
+            last = Some(album);
+        }
+        albums.last_mut().expect("eben angelegt").push(path.into());
+    }
+    Ok(albums)
 }
 
 /// Setzt den aktuellen Thread auf niedrige Priorität (Hintergrund).

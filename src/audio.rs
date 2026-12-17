@@ -225,6 +225,9 @@ pub struct Audio {
     /// und man kann im Player ein Gerät wählen.
     out: Option<Output>,
     volume: f32,
+    /// ReplayGain beim Abspielen (Einstellung) und Verstärkung des laufenden Titels
+    replaygain: crate::replaygain::ApplyMode,
+    gain: f32,
     /// true, solange ein Titel geladen ist (spielend oder pausiert)
     active: bool,
     /// Name des Geräts, auf dem der Strom läuft
@@ -264,6 +267,8 @@ impl Audio {
         Self {
             out,
             volume: 0.8,
+            replaygain: crate::replaygain::ApplyMode::Off,
+            gain: 1.0,
             active: false,
             device,
             lost,
@@ -312,7 +317,7 @@ impl Audio {
         let (stream, device) = open_stream(name, &lost)?; // scheitert -> nichts verändert
 
         let sink = Player::connect_new(stream.mixer());
-        sink.set_volume(self.volume);
+        sink.set_volume(self.volume * self.gain);
         // alter Strom und Sink werden hier ersetzt (stoppt die alte Wiedergabe)
         self.out = Some(Output { stream, sink });
         self.device = device;
@@ -363,7 +368,8 @@ impl Audio {
 
         // Neuen Sink anlegen; der alte wird beim Ersetzen gestoppt.
         let sink = Player::connect_new(out.stream.mixer());
-        sink.set_volume(self.volume);
+        self.gain = self.replaygain_factor(path);
+        sink.set_volume(self.volume * self.gain);
         // Analyse des vorigen Titels beenden (der Thread endet, sobald sein Tap weg ist)
         self.analysis = None;
         let label = path
@@ -373,11 +379,7 @@ impl Audio {
         // Opus (eigener Decoder). Eine .ogg/.oga kann Vorbis, FLAC oder Opus enthalten; symphonia
         // kann Opus nicht decodieren, daher die Weiche am Inhalt. Alles andere erkennt der
         // Standard-Decoder selbst (Feature `ogg`: Vorbis, FLAC; Speex wird nie unterstützt).
-        let is_opus = ext == "opus"
-            || (cfg!(feature = "ogg")
-                && matches!(ext.as_str(), "ogg" | "oga")
-                && is_ogg_opus(path));
-        if is_opus {
+        if is_opus_file(path, &ext) {
             self.append_source(&sink, OpusSource::open(path)?, label);
         } else {
             self.append_source(&sink, Decoder::try_from(File::open(path)?)?, label);
@@ -492,9 +494,44 @@ impl Audio {
     pub fn set_volume(&mut self, v: f32) {
         self.volume = v.clamp(0.0, 1.0);
         if let Some(sink) = self.sink() {
-            sink.set_volume(self.volume);
+            sink.set_volume(self.volume * self.gain);
         }
     }
+
+    /// ReplayGain beim Abspielen: aus, Track- oder Album-Gain (gilt ab dem nächsten Titel).
+    pub fn set_replaygain(&mut self, mode: crate::replaygain::ApplyMode) {
+        self.replaygain = mode;
+    }
+
+    /// Verstärkung für diese Datei aus ihren ReplayGain-Tags (1.0 = unverändert).
+    fn replaygain_factor(&self, path: &Path) -> f32 {
+        if self.replaygain == crate::replaygain::ApplyMode::Off {
+            return 1.0;
+        }
+        crate::replaygain::read_tags(path).map_or(1.0, |tags| {
+            crate::replaygain::playback_factor(&tags, self.replaygain)
+        })
+    }
+}
+
+/// Opus-Datei? (Endung `opus`, oder – mit Feature `ogg` – `.ogg`/`.oga` mit Opus-Inhalt)
+fn is_opus_file(path: &Path, ext: &str) -> bool {
+    ext == "opus" || (cfg!(feature = "ogg") && matches!(ext, "ogg" | "oga") && is_ogg_opus(path))
+}
+
+/// Öffnet eine Datei zum vollständigen Dekodieren (Lautheitsmessung): dieselben Decoder wie
+/// bei der Wiedergabe. Interleaved f32, Kanalzahl und Abtastrate aus der Quelle.
+pub fn open_source(path: &Path) -> Result<Box<dyn Source + Send>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    Ok(if is_opus_file(path, &ext) {
+        Box::new(OpusSource::open(path)?)
+    } else {
+        Box::new(Decoder::try_from(File::open(path)?)?)
+    })
 }
 
 /// Enthält die Ogg-Datei einen Opus-Stream? (Der Kopf `OpusHead` steht im ersten Paket,
@@ -850,6 +887,8 @@ mod tests {
         let mut audio = Audio {
             out: None,
             volume: 0.8,
+            replaygain: crate::replaygain::ApplyMode::Off,
+            gain: 1.0,
             active: false,
             device: None,
             lost: Arc::new(AtomicBool::new(false)),

@@ -82,6 +82,24 @@ Künstler „Unknown Artist“. Titel mit Compilation-Tag landen in „Compilati
   doppelklicken (nur Benutzer-Registry). FYA erscheint danach unter „Öffnen mit“; das Standardprogramm
   wählt man dort selbst. Eine zweite Instanz wird nicht erkannt: jede geöffnete Datei startet ein eigenes Fenster.
 
+## ReplayGain 2.0
+Settings → „Mediathek messen“ misst die Lautheit aller Titel nach ITU-R BS.1770 / EBU R128
+(Crate `ebur128`, reines Rust) und schreibt **Track- und Album-Gain** samt Peak als Tags **in die Musikdateien**:
+
+```
+REPLAYGAIN_TRACK_GAIN = -4.20 dB      REPLAYGAIN_TRACK_PEAK = 0.987000
+REPLAYGAIN_ALBUM_GAIN = -3.10 dB      REPLAYGAIN_ALBUM_PEAK = 0.998000
+```
+
+- Referenzpegel -18 LUFS (ReplayGain 2.0); der Peak ist der größte True-Peak (linear).
+- ID3v2 (mp3): `TXXX:REPLAYGAIN_*`; MP4/m4a: `----:com.apple.iTunes:replaygain_*`; Vorbis/Opus: `REPLAYGAIN_*`.
+  Opus-Dateien bekommen keine `R128_*`-Tags und keinen Header-Gain.
+- Ein Album ist der Album-Ordner der Mediathek. Alben, deren Titel schon alle vier Tags haben, werden
+  übersprungen; schlägt bei einem Titel Dekodieren oder Schreiben fehl, bekommt das Album keinen Album-Gain.
+- Das Dropdown daneben wählt, was **beim Abspielen** angewendet wird: aus (Standard), Track- oder Album-Gain.
+  Der Gain wird so begrenzt, dass der Peak nicht über 0 dBFS steigt; ohne Tags bleibt die Lautstärke unverändert.
+  Der Lautstärke-Slider bleibt davon unberührt.
+
 ## Cargo-Features
 | Feature | Standard | Wirkung |
 |---|---|---|
@@ -177,3 +195,4 @@ Das Suchfeld sucht ab zwei Zeichen in Künstler, Album und Titel.
 * https://github.com/longbridge/gpui-kit
 * https://github.com/ruuda/bs1770
 * https://ffmpeg-cookbook.com/en/articles/loudness-normalization/
+* https://github.com/tsirysndr/music-player

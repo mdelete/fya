@@ -12,6 +12,7 @@ mod media_controls;
 mod mixtape;
 mod musicbrainz;
 mod open_files;
+mod replaygain;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -389,6 +390,12 @@ enum Message {
     /// Einstellung: Mixtapes immer konvertieren (an/aus) bzw. Zielformat
     MixtapeConvert(bool),
     MixtapeFormat(mixtape::Format),
+    /// ReplayGain beim Abspielen: Aus / Titel / Album
+    ReplayGainMode(replaygain::ApplyMode),
+    /// Lautheit der Mediathek messen und in die Dateien taggen
+    MeasureReplayGain,
+    CancelReplayGain,
+    ReplayGainDone(Result<replaygain::Summary, String>),
     /// Einstellung: BPM der gespielten Titel analysieren (vorerst nur Log)
     AnalyzeBpm(bool),
     /// Taste „p“: Titel zu Playlist hinzufügen
@@ -591,6 +598,12 @@ struct PlayerApp {
     theme_options: Vec<Theme>,
     /// Oberflächensprache (Einstellung)
     language: lang::Lang,
+    /// ReplayGain: Anwendung beim Abspielen (Einstellung) und Messlauf über die Mediathek
+    replaygain: replaygain::ApplyMode,
+    rg_running: bool,
+    rg_cancel: Arc<AtomicBool>,
+    rg_progress: Arc<replaygain::Progress>,
+    rg_result: Option<String>,
     /// Mixtapes per ffmpeg konvertieren (Einstellung), Zielformat, gefundenes ffmpeg
     mixtape_convert: bool,
     mixtape_format: mixtape::Format,
@@ -820,6 +833,11 @@ impl PlayerApp {
             theme: halloy_theme(),
             theme_options: theme_options(),
             language,
+            replaygain: replaygain::ApplyMode::Off,
+            rg_running: false,
+            rg_cancel: Arc::new(AtomicBool::new(false)),
+            rg_progress: Arc::new(replaygain::Progress::default()),
+            rg_result: None,
             mixtape_convert: false,
             analyze_bpm: false,
             mixtape_format: mixtape::Format::Opus,
@@ -872,6 +890,14 @@ impl PlayerApp {
             .and_then(|k| mixtape::Format::from_key(&k))
         {
             app.mixtape_format = f;
+        }
+        if let Some(m) = app
+            .library
+            .setting("replaygain")
+            .and_then(|k| replaygain::ApplyMode::from_key(&k))
+        {
+            app.replaygain = m;
+            app.audio.set_replaygain(m);
         }
         // ohne das Feature `bpm` gibt es die Analyse (und ihre Einstellung) nicht
         app.analyze_bpm =
@@ -1061,7 +1087,9 @@ impl PlayerApp {
         // Leertaste = Play/Pause (nur wenn kein Widget die Taste verbraucht hat)
         let keys = event::listen_with(map_key);
 
-        let spinner = if self.mb_running && self.view == View::MusicBrainz {
+        let spinner = if (self.mb_running && self.view == View::MusicBrainz)
+            || (self.rg_running && self.view == View::Settings)
+        {
             time::every(Duration::from_millis(30)).map(|_| Message::SpinnerTick)
         } else {
             Subscription::none()
@@ -1279,6 +1307,51 @@ impl PlayerApp {
                     self.status =
                         Some(t!("status.setting_save_failed", e = format!("{e:#}")).to_string());
                 }
+            }
+            Message::ReplayGainMode(m) => {
+                self.replaygain = m;
+                self.audio.set_replaygain(m);
+                if let Err(e) = self.library.set_setting("replaygain", m.key()) {
+                    self.status =
+                        Some(t!("status.setting_save_failed", e = format!("{e:#}")).to_string());
+                }
+            }
+            Message::MeasureReplayGain => {
+                if self.rg_running {
+                    return Task::none();
+                }
+                self.rg_running = true;
+                self.rg_result = None;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.rg_cancel = cancel.clone();
+                let progress = Arc::new(replaygain::Progress::default());
+                self.rg_progress = progress.clone();
+                let db_path = self.db_path.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let res = replaygain::measure_library(&db_path, &cancel, &progress)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(res);
+                });
+                return Task::perform(
+                    async move { rx.await.unwrap_or_else(|e| Err(e.to_string())) },
+                    Message::ReplayGainDone,
+                );
+            }
+            Message::CancelReplayGain => self.rg_cancel.store(true, Ordering::Relaxed),
+            Message::ReplayGainDone(res) => {
+                self.rg_running = false;
+                self.rg_result = Some(match res {
+                    Ok(s) => t!(
+                        "rg.result",
+                        albums = s.albums,
+                        tracks = s.tracks,
+                        skipped = s.skipped,
+                        errors = s.errors
+                    )
+                    .to_string(),
+                    Err(e) => t!("rg.failed", e = e).to_string(),
+                });
             }
             Message::ToggleDeviceMenu => {
                 self.device_menu_open = !self.device_menu_open;
@@ -1574,6 +1647,10 @@ impl PlayerApp {
             Message::PlaylistPaneResized(e) => self.pl_columns.resize(e.split, e.ratio),
             Message::CompPaneResized(e) => self.comp_columns.resize(e.split, e.ratio),
             Message::OpenTagEditor => {
+                // Während der Lautheitsmessung schreibt ein anderer Thread in dieselben Dateien
+                if self.rg_running {
+                    return Task::none();
+                }
                 if !matches!(
                     self.view,
                     View::Music | View::Compilations | View::Playlists
@@ -2928,6 +3005,44 @@ impl PlayerApp {
             .into()
     }
 
+    fn replaygain_setting(&self) -> Element<'_, Message> {
+        let mut run = row![
+            pick_list(
+                replaygain::ApplyMode::ALL,
+                Some(self.replaygain),
+                Message::ReplayGainMode,
+            ),
+            button(text(t!("rg.measure").to_string()))
+                .on_press_maybe((!self.rg_running).then_some(Message::MeasureReplayGain)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if self.rg_running {
+            let current = self.rg_progress.current.load(Ordering::Relaxed);
+            let total = self.rg_progress.total.load(Ordering::Relaxed);
+            run = run
+                .push(
+                    icon(ICON_SPINNER, 18.0, col().text)
+                        .rotation(iced::Rotation::Floating(self.spinner_angle.into())),
+                )
+                .push(text(format!("{current}/{total}")).size(13))
+                .push(
+                    button(text(t!("common.cancel").to_string()))
+                        .on_press(Message::CancelReplayGain),
+                );
+        }
+        let mut col_ = column![
+            text(t!("rg.title").to_string()).size(12),
+            run,
+            text(t!("rg.hint").to_string()).size(12).color(col().dim),
+        ]
+        .spacing(8);
+        if let (false, Some(msg)) = (self.rg_running, &self.rg_result) {
+            col_ = col_.push(text(msg.as_str()).size(12));
+        }
+        col_.into()
+    }
+
     fn settings_view(&self) -> Element<'_, Message> {
         container(
             column![
@@ -2952,6 +3067,7 @@ impl PlayerApp {
                 pick_list(lang::LANGS, Some(self.language), Message::LanguageSelected,),
                 text(t!("settings.mixtape").to_string()).size(12),
                 self.mixtape_setting(),
+                self.replaygain_setting(),
             ]
             // BPM-Analyse: nur mit dem Feature `bpm`
             .extend(if cfg!(feature = "bpm") {
